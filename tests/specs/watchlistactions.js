@@ -18,7 +18,7 @@ async function isWatched( client, title ) {
 	return response.query.pages[ 0 ].watched === true;
 }
 
-async function setWatched( client, title, watched ) {
+async function setWatched( client, title, watched, expiry ) {
 	const tokens = await client.request( { action: 'query', meta: 'tokens', type: 'watch' } );
 	const params = {
 		action: 'watch',
@@ -28,7 +28,21 @@ async function setWatched( client, title, watched ) {
 	if ( !watched ) {
 		params.unwatch = 1;
 	}
+	if ( expiry !== undefined ) {
+		params.expiry = expiry;
+	}
 	await client.request( params );
+}
+
+async function getWatchExpiry( client, title ) {
+	const response = await client.request( {
+		action: 'query',
+		prop: 'info',
+		inprop: 'watched|watchlistexpiry',
+		titles: title,
+		formatversion: 2
+	} );
+	return response.query.pages[ 0 ].watchlistexpiry;
 }
 
 describe( 'Watchlist actions', () => {
@@ -120,6 +134,83 @@ describe( 'Watchlist actions', () => {
 		await expect( successMessage ).toHaveText( expect.stringContaining( name ) );
 		await expect( EditWatchlistPage.title( name ) ).not.toExist();
 		expect( await isWatched( adminApi, name ) ).toBe( false );
+	} );
+
+	it( 'should show Unwatch after watching a page TC-6711211', async () => {
+		await WatchstarPage.open( name );
+		await expect( WatchstarPage.watchItem ).toExist();
+		await expect( WatchstarPage.unwatchItem ).not.toExist();
+
+		await WatchstarPage.watch();
+
+		await expect( WatchstarPage.unwatchItem ).toExist();
+		await expect( WatchstarPage.watchItem ).not.toExist();
+		await browser.waitUntil( () => isWatched( adminApi, name ), { timeoutMsg: 'page was not added to the watchlist' } );
+	} );
+
+	it( 'should list a page watched with an expiry on Special:EditWatchlist TC-6711212', async () => {
+		await setWatched( adminApi, name, true, '1 week' );
+
+		await WatchstarPage.open( name );
+		await expect( WatchstarPage.unwatchItem ).toExist();
+		await EditWatchlistPage.open( name );
+		await expect( EditWatchlistPage.title( name ) ).toExist();
+		expect( await isWatched( adminApi, name ) ).toBe( true );
+		expect( await getWatchExpiry( adminApi, name ) ).toMatch( /^\d{4}-\d{2}-\d{2}T/ );
+	} );
+
+	it( 'should drop a watch from the watchlist once its expiry has passed TC-6711213', async () => {
+		await setWatched( adminApi, name, true, '1 second' );
+
+		await browser.waitUntil( async () => !( await isWatched( adminApi, name ) ), {
+			timeout: 30000,
+			timeoutMsg: 'expired watch is still on the watchlist'
+		} );
+
+		await EditWatchlistPage.open( name );
+		await expect( EditWatchlistPage.title( name ) ).not.toExist();
+		await WatchstarPage.open( name );
+		await expect( WatchstarPage.watchItem ).toExist();
+		await expect( WatchstarPage.unwatchItem ).not.toExist();
+	} );
+
+	it( 'should keep a watch on the watchlist before its expiry TC-6711214', async () => {
+		await setWatched( adminApi, name, true, '1 week' );
+
+		await WatchlistPage.open();
+		await EditWatchlistPage.open( name );
+		await expect( EditWatchlistPage.title( name ) ).toExist();
+		await WatchstarPage.open( name );
+		await expect( WatchstarPage.unwatchItem ).toExist();
+		expect( await isWatched( adminApi, name ) ).toBe( true );
+	} );
+
+	it( 'should let a second user watch with an expiry, with no gate TC-6711215', async () => {
+		const otherPage = getTestString( 'WatchOther-' );
+		await otherApi.edit( otherPage, getTestString( 'content-' ), 'created for expiry' );
+
+		await setWatched( adminApi, name, true, '1 month' );
+		await setWatched( otherApi, otherPage, true, '1 month' );
+
+		expect( await isWatched( adminApi, name ) ).toBe( true );
+		expect( await isWatched( otherApi, otherPage ) ).toBe( true );
+		expect( await getWatchExpiry( adminApi, name ) ).toMatch( /^\d{4}-\d{2}-\d{2}T/ );
+		expect( await getWatchExpiry( otherApi, otherPage ) ).toMatch( /^\d{4}-\d{2}-\d{2}T/ );
+	} );
+
+	it( 'should accept every expiry period and a permanent watch TC-6711216', async () => {
+		const periods = [ '1 week', '1 month', '3 months', '6 months' ];
+		for ( const period of periods ) {
+			const title = getTestString( 'WatchPeriod-' );
+			await otherApi.edit( title, getTestString( 'content-' ), 'created for expiry period' );
+			await setWatched( adminApi, title, true, period );
+			expect( await isWatched( adminApi, title ) ).toBe( true );
+			expect( await getWatchExpiry( adminApi, title ) ).toMatch( /^\d{4}-\d{2}-\d{2}T/ );
+		}
+
+		await setWatched( adminApi, name, true, 'infinite' );
+		expect( await isWatched( adminApi, name ) ).toBe( true );
+		expect( await getWatchExpiry( adminApi, name ) ).toBeUndefined();
 	} );
 
 	it( 'should also watch the talk page when watching a page', async () => {
